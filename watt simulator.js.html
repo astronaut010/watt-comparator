@@ -1,0 +1,976 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WattCompare Simulator</title>
+    <!-- Load Tailwind CSS via CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Load React and ReactDOM -->
+    <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+    <!-- Load Babel for JSX compilation -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <!-- Load Font Awesome for Icons -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <style>
+        /* Custom styles for appearance */
+        body {
+            font-family: 'Inter', sans-serif;
+            margin: 0;
+            padding: 0;
+        }
+        /* Ensure the main container scrolls nicely */
+        #root {
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+        }
+    </style>
+</head>
+<body class="bg-gray-100 dark:bg-gray-900 text-gray-900 dark:text-white">
+
+    <div id="root"></div>
+
+    <script type="module">
+        // Import Firebase modules
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { 
+            getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, 
+            GoogleAuthProvider, signInWithPopup, signOut 
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { 
+            getFirestore, doc, onSnapshot, collection, query, setDoc, addDoc, 
+            deleteDoc, orderBy, getDocs, limit, serverTimestamp, setLogLevel 
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Global variables provided by the environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        // Initialize Firebase App and Services
+        let app;
+        let db;
+        let auth;
+        
+        try {
+            if (Object.keys(firebaseConfig).length > 0) {
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                setLogLevel('Debug');
+            } else {
+                console.error("Firebase config is missing. Using fallback logic.");
+            }
+        } catch (e) {
+            console.error("Error initializing Firebase:", e);
+        }
+
+        // Expose necessary variables to the global scope for the React component (which is compiled by Babel in a script tag)
+        window.FB = {
+            appId,
+            firebaseConfig,
+            initialAuthToken,
+            app,
+            db,
+            auth,
+            // Expose Firestore and Auth functions needed by the component
+            getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, 
+            GoogleAuthProvider, signInWithPopup, signOut,
+            getFirestore, doc, onSnapshot, collection, query, setDoc, addDoc, 
+            deleteDoc, orderBy, limit, serverTimestamp, setLogLevel,
+        };
+    </script>
+
+    <script type="text/babel">
+        
+        const { 
+            appId, initialAuthToken, app, 
+            db: initialDb, 
+            auth: initialAuth, 
+            getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, 
+            GoogleAuthProvider, signInWithPopup, signOut,
+            getFirestore, doc, onSnapshot, collection, query, setDoc, addDoc, 
+            deleteDoc, orderBy, limit, serverTimestamp, setLogLevel
+        } = window.FB || {};
+        
+        // Helper to format currency (assuming USD for example)
+        const formatCurrency = (amount) => 
+            new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(amount);
+
+        // Helper to format numbers for display
+        const formatNumber = (num, decimals = 1) => num.toLocaleString('en-US', { maximumFractionDigits: decimals });
+
+        // --- Utility: Carbon Emission Calculation ---
+        const CARBON_FACTOR_KG_PER_KWH = 0.4; 
+        const KG_TO_LBS = 2.20462;
+
+        // --- Main Application Component ---
+        const App = () => {
+            // FIX: Initializing hooks inside the functional component body
+            const [db, setDb] = React.useState(initialDb);
+            const [auth, setAuth] = React.useState(initialAuth);
+            
+            const [isAuthReady, setIsAuthReady] = React.useState(false);
+            const [user, setUser] = React.useState(null);
+            const [userId, setUserId] = React.useState(null);
+            const [view, setView] = React.useState('compare'); // 'compare', 'dashboard', 'settings'
+            const [error, setError] = React.useState(null);
+            const [isLoading, setIsLoading] = React.useState(true);
+
+            // State for Firestore data
+            const [electricityRate, setElectricityRate] = React.useState(0.15); // Default to $0.15/kWh
+            const [appliances, setAppliances] = React.useState([]);
+            const [monthlyLogs, setMonthlyLogs] = React.useState([]);
+            
+            // State for comparison module
+            const [comparison, setComparison] = React.useState({ 
+                A: null, 
+                B: null 
+            });
+
+            // --- FIREBASE INITIALIZATION & AUTHENTICATION ---
+            React.useEffect(() => {
+                if (!auth || !db) {
+                     // If Firebase services couldn't be initialized above (e.g., config error),
+                     // we still need to show the app, but without persistent features.
+                    console.warn("Firebase services are not available. App will run in non-persistent/anonymous mode.");
+                    setIsAuthReady(true);
+                    setIsLoading(false);
+                    return;
+                }
+
+                // 1. Initial Sign-in using custom token or anonymously
+                const signInUser = async () => {
+                    try {
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(auth, initialAuthToken);
+                        } else {
+                            await signInAnonymously(auth);
+                        }
+                    } catch (e) {
+                        console.error("Initial Firebase sign-in failed:", e);
+                        setError("Failed to sign in. Data will not be saved.");
+                    }
+                };
+                
+                // 2. Set up Auth State Listener
+                const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+                    if (currentUser) {
+                        setUser(currentUser);
+                        setUserId(currentUser.uid);
+                    } else {
+                        setUserId(null); 
+                    }
+                    setIsAuthReady(true);
+                    setIsLoading(false);
+                });
+
+                // Start the sign-in process
+                signInUser();
+
+                return () => unsubscribe();
+            }, [auth, db]);
+
+            // --- FIRESTORE SUBSCRIPTIONS (Data Fetching) ---
+            React.useEffect(() => {
+                if (!isAuthReady || !userId || !db) return;
+
+                // 1. Subscribe to User Rate
+                const rateDocRef = doc(db, `artifacts/${appId}/users/${userId}/settings/user_rate`);
+                const unsubscribeRate = onSnapshot(rateDocRef, (docSnap) => {
+                    if (docSnap.exists() && docSnap.data().rate) {
+                        setElectricityRate(docSnap.data().rate);
+                    }
+                }, (err) => console.error("Rate subscription error:", err));
+
+                // 2. Subscribe to Appliances Collection
+                const appliancesColRef = collection(db, `artifacts/${appId}/users/${userId}/appliances`);
+                const unsubscribeAppliances = onSnapshot(appliancesColRef, (snapshot) => {
+                    const list = snapshot.docs.map(doc => ({
+                        id: doc.id,
+                        ...doc.data()
+                    }));
+                    setAppliances(list);
+                }, (err) => console.error("Appliances subscription error:", err));
+
+                // 3. Subscribe to Monthly Logs
+                const logsColRef = collection(db, `artifacts/${appId}/users/${userId}/monthly_logs`);
+                // Note: orderBy is commented out to avoid requiring an index
+                const q = query(logsColRef, limit(12)); 
+
+                const unsubscribeLogs = onSnapshot(q, (snapshot) => {
+                    const logs = snapshot.docs.map(doc => ({
+                        id: doc.id,
+                        ...doc.data(),
+                        // Ensure date is a valid Date object for sorting
+                        date: doc.data().date?.toDate ? doc.data().date.toDate() : (doc.data().date ? new Date(doc.data().date) : new Date()),
+                    }));
+                    // Sort locally since orderBy was removed from the query
+                    setMonthlyLogs(logs.sort((a, b) => new Date(b.date) - new Date(a.date))); 
+                }, (err) => console.error("Monthly logs subscription error:", err));
+
+                return () => {
+                    unsubscribeRate();
+                    unsubscribeAppliances();
+                    unsubscribeLogs();
+                };
+            }, [isAuthReady, userId, db]);
+
+            // --- AUTH ACTIONS ---
+            const handleGoogleSignIn = async () => {
+                if (!auth) { setError("Authentication service not initialized."); return; }
+                setIsLoading(true);
+                const provider = new GoogleAuthProvider();
+                try {
+                    await signInWithPopup(auth, provider);
+                } catch (e) {
+                    console.error("Google sign-in failed:", e);
+                    setError("Google sign-in failed. Check console for details.");
+                } finally {
+                    setIsLoading(false);
+                }
+            };
+
+            const handleSignOut = async () => {
+                if (!auth) return;
+                try {
+                    await signOut(auth);
+                    setUser(null);
+                    setUserId(null);
+                    // Clear user-specific states
+                    setAppliances([]);
+                    setMonthlyLogs([]);
+                    setComparison({ A: null, B: null });
+                } catch (e) {
+                    console.error("Sign-out failed:", e);
+                    setError("Sign out failed.");
+                }
+            };
+
+            // --- FIRESTORE CRUD OPERATIONS ---
+
+            const saveRate = async (rate) => {
+                if (!db || !userId) { setError("Database not available or user not signed in."); return; }
+                try {
+                    const rateDocRef = doc(db, `artifacts/${appId}/users/${userId}/settings/user_rate`);
+                    await setDoc(rateDocRef, { rate: parseFloat(rate) });
+                } catch (e) {
+                    console.error("Failed to save rate:", e);
+                    setError("Failed to save rate.");
+                }
+            };
+
+            const addAppliance = async (data) => {
+                if (!db || !userId) { setError("Database not available or user not signed in."); return; }
+                try {
+                    const appliancesColRef = collection(db, `artifacts/${appId}/users/${userId}/appliances`);
+                    await addDoc(appliancesColRef, {
+                        ...data,
+                        aec: parseFloat(data.aec),
+                        price: parseFloat(data.price),
+                        createdAt: serverTimestamp()
+                    });
+                } catch (e) {
+                    console.error("Failed to add appliance:", e);
+                    setError("Failed to add appliance.");
+                }
+            };
+
+            const deleteAppliance = async (applianceId) => {
+                if (!db || !userId) { setError("Database not available or user not signed in."); return; }
+                try {
+                    const docRef = doc(db, `artifacts/${appId}/users/${userId}/appliances`, applianceId);
+                    await deleteDoc(docRef);
+                    // Remove from comparison if selected
+                    setComparison(prev => ({
+                        A: prev.A?.id === applianceId ? null : prev.A,
+                        B: prev.B?.id === applianceId ? null : prev.B,
+                    }));
+                } catch (e) {
+                    console.error("Failed to delete appliance:", e);
+                    setError("Failed to delete appliance.");
+                }
+            };
+
+            const addMonthlyLog = async (data) => {
+                if (!db || !userId) { setError("Database not available or user not signed in."); return; }
+                try {
+                    const logsColRef = collection(db, `artifacts/${appId}/users/${userId}/monthly_logs`);
+                    await addDoc(logsColRef, {
+                        ...data,
+                        kwhUsed: parseFloat(data.kwhUsed),
+                        date: new Date(data.date), // Convert string date (YYYY-MM) to Date object
+                        createdAt: serverTimestamp()
+                    });
+                } catch (e) {
+                    console.error("Failed to add log:", e);
+                    setError("Failed to add monthly log.");
+                }
+            };
+
+            // --- CORE CALCULATIONS ---
+
+            const calculateAnnualCost = (aec, rate) => aec * rate;
+
+            const calculateCarbonFootprint = (aec) => {
+                const kg = aec * CARBON_FACTOR_KG_PER_KWH;
+                return { kg, lbs: kg * KG_TO_LBS };
+            };
+
+            const calculateTimeSaver = React.useCallback((appA, appB, rate) => {
+                if (!appA || !appB || !rate) return null;
+
+                const costA = calculateAnnualCost(appA.aec, rate);
+                const costB = calculateAnnualCost(appB.aec, rate);
+
+                // Determine which is more efficient (lower AEC = lower cost)
+                const moreEfficient = costA < costB ? appA : appB;
+                const lessEfficient = costA < costB ? appB : appA;
+                
+                const priceDifference = Math.abs(moreEfficient.price - lessEfficient.price);
+                const annualSavings = Math.abs(calculateAnnualCost(lessEfficient.aec, rate) - calculateAnnualCost(moreEfficient.aec, rate));
+
+                if (annualSavings <= 0) return 0; // Avoid division by zero
+
+                const timeToSaveYears = priceDifference / annualSavings;
+
+                return {
+                    timeToSaveYears,
+                    priceDifference,
+                    annualSavings,
+                    moreEfficient,
+                    lessEfficient
+                };
+            }, [electricityRate]);
+
+            // --- UI Components ---
+
+            const NavButton = ({ target, label, icon }) => (
+                <button
+                    onClick={() => setView(target)}
+                    className={`flex flex-col items-center justify-center p-2 text-sm transition-colors duration-200 ${
+                        view === target ? 'text-indigo-600 bg-indigo-50 dark:bg-gray-700' : 'text-gray-500 hover:text-indigo-600 hover:bg-gray-100 dark:hover:bg-gray-700'
+                    } rounded-lg w-full`}
+                >
+                    <i className={`text-xl mb-1 ${icon}`}></i>
+                    <span className="hidden sm:inline">{label}</span>
+                </button>
+            );
+
+            const ComparisonCard = ({ appliance, type, onSelect, onDelete }) => {
+                const annualCost = appliance ? calculateAnnualCost(appliance.aec, electricityRate) : 0;
+                const carbon = appliance ? calculateCarbonFootprint(appliance.aec) : { kg: 0, lbs: 0 };
+
+                return (
+                    <div className={`p-4 rounded-xl shadow-lg transition-all duration-300 flex flex-col h-full ${appliance ? 'bg-white dark:bg-gray-700 border-2 border-indigo-400' : 'bg-gray-50 dark:bg-gray-800 border-2 border-dashed border-gray-300'}`}>
+                        <div className="flex justify-between items-start mb-3">
+                            <h3 className={`text-lg font-bold ${type === 'A' ? 'text-indigo-600' : 'text-purple-600'}`}>{`APPLIANCE ${type}`}</h3>
+                            {appliance && (
+                                <button onClick={() => onDelete(appliance.id)} className="text-red-500 hover:text-red-700 p-1">
+                                    <i className="fas fa-trash-alt"></i>
+                                </button>
+                            )}
+                        </div>
+
+                        {!appliance ? (
+                            <div className="flex-1 flex flex-col justify-center items-center">
+                                <p className="text-gray-500 dark:text-gray-400 mb-4">Select an appliance to compare.</p>
+                                <button
+                                    onClick={() => onSelect(type)}
+                                    className={`px-4 py-2 text-white font-semibold rounded-full shadow-md transition-all duration-300 ${type === 'A' ? 'bg-indigo-500 hover:bg-indigo-600' : 'bg-purple-500 hover:bg-purple-600'}`}
+                                >
+                                    Select Appliance
+                                </button>
+                            </div>
+                        ) : (
+                            <div className="space-y-2 flex-1">
+                                <p className="font-bold text-xl truncate" title={appliance.name}>{appliance.name}</p>
+                                <p className="text-sm text-gray-500 dark:text-gray-400">
+                                    Purchase Price: <span className="font-semibold text-gray-800 dark:text-white">{formatCurrency(appliance.price)}</span>
+                                </p>
+                                <p className="text-sm text-gray-500 dark:text-gray-400">
+                                    AEC (kWh/yr): <span className="font-semibold text-gray-800 dark:text-white">{formatNumber(appliance.aec)} kWh</span>
+                                </p>
+                                <div className="pt-2 border-t mt-2 border-gray-200 dark:border-gray-600">
+                                    <p className="text-md font-semibold text-green-600 dark:text-green-400">
+                                        Estimated Annual Cost:
+                                    </p>
+                                    <p className="text-2xl font-extrabold text-green-700 dark:text-green-300">
+                                        {formatCurrency(annualCost)}
+                                    </p>
+                                </div>
+                                <p className="text-xs text-gray-500 dark:text-gray-400 mt-2">
+                                    Carbon Footprint: {formatNumber(carbon.kg)} kg CO₂/yr
+                                </p>
+                            </div>
+                        )}
+                    </div>
+                );
+            };
+            
+            // --- View Components ---
+
+            const ComparisonView = () => {
+                const comparisonResult = React.useMemo(() => 
+                    calculateTimeSaver(comparison.A, comparison.B, electricityRate)
+                , [comparison.A, comparison.B, electricityRate]);
+
+                const [isAdding, setIsAdding] = React.useState(false);
+                const [isSelecting, setIsSelecting] = React.useState(false);
+                const [selectFor, setSelectFor] = React.useState(null); // 'A' or 'B'
+
+                const handleSelectAppliance = (type) => {
+                    setSelectFor(type);
+                    setIsSelecting(true);
+                };
+
+                const handleAppliancePick = (appliance) => {
+                    setComparison(prev => ({
+                        ...prev,
+                        [selectFor]: appliance
+                    }));
+                    setIsSelecting(false);
+                };
+
+                const ApplianceForm = ({ onSubmit }) => {
+                    const [name, setName] = React.useState('');
+                    const [price, setPrice] = React.useState('');
+                    const [aec, setAEC] = React.useState('');
+                    const [formError, setFormError] = React.useState('');
+
+                    const handleSubmit = (e) => {
+                        e.preventDefault();
+                        setFormError('');
+
+                        if (!name || !price || !aec) {
+                            setFormError('All fields are required.');
+                            return;
+                        }
+                        if (isNaN(price) || isNaN(aec) || parseFloat(price) < 0 || parseFloat(aec) < 0) {
+                            setFormError('Price and AEC must be valid positive numbers.');
+                            return;
+                        }
+
+                        onSubmit({ name, price, aec });
+                        setIsAdding(false);
+                    };
+
+                    return (
+                        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-4 z-50">
+                            <div className="bg-white dark:bg-gray-800 rounded-xl shadow-2xl w-full max-w-lg p-6">
+                                <h3 className="text-2xl font-bold mb-4 text-indigo-600 dark:text-indigo-400">Add New Appliance</h3>
+                                <p className="text-sm text-gray-500 dark:text-gray-400 mb-4">
+                                    *This simulates the result of the OCR scan. Please input the Annual Energy Consumption (AEC) and Purchase Price manually.
+                                </p>
+                                <form onSubmit={handleSubmit} className="space-y-4">
+                                    <input
+                                        type="text"
+                                        placeholder="Appliance Name (e.g., Samsung Fridge Model X)"
+                                        value={name}
+                                        onChange={(e) => setName(e.target.value)}
+                                        className="w-full p-3 border border-gray-300 dark:border-gray-600 rounded-lg dark:bg-gray-700"
+                                    />
+                                    <div className="flex space-x-4">
+                                        <input
+                                            type="number"
+                                            placeholder="Purchase Price ($)"
+                                            value={price}
+                                            onChange={(e) => setPrice(e.target.value)}
+                                            className="w-1/2 p-3 border border-gray-300 dark:border-gray-600 rounded-lg dark:bg-gray-700"
+                                            min="0"
+                                        />
+                                        <input
+                                            type="number"
+                                            placeholder="AEC (kWh/year) [OCR Result]"
+                                            value={aec}
+                                            onChange={(e) => setAEC(e.target.value)}
+                                            className="w-1/2 p-3 border border-gray-300 dark:border-gray-600 rounded-lg dark:bg-gray-700"
+                                            min="0"
+                                        />
+                                    </div>
+                                    {formError && <p className="text-red-500 text-sm">{formError}</p>}
+                                    <div className="flex justify-end space-x-3 mt-6">
+                                        <button
+                                            type="button"
+                                            onClick={() => setIsAdding(false)}
+                                            className="px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-full text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 transition"
+                                        >
+                                            Cancel
+                                        </button>
+                                        <button
+                                            type="submit"
+                                            className="px-4 py-2 bg-indigo-600 text-white rounded-full shadow-md hover:bg-indigo-700 transition"
+                                        >
+                                            Save Appliance
+                                        </button>
+                                    </div>
+                                </form>
+                            </div>
+                        </div>
+                    );
+                };
+                
+                const ApplianceSelector = ({ onPick, onCancel }) => (
+                    <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-4 z-50">
+                        <div className="bg-white dark:bg-gray-800 rounded-xl shadow-2xl w-full max-w-2xl h-3/4 overflow-hidden flex flex-col">
+                            <div className="p-4 border-b dark:border-gray-700 flex justify-between items-center">
+                                <h3 className="text-xl font-bold">Select Appliance for Comparison</h3>
+                                <button onClick={onCancel} className="text-gray-500 hover:text-red-500"><i className="fas fa-times"></i></button>
+                            </div>
+                            <div className="p-4 overflow-y-auto space-y-3 flex-1">
+                                {appliances.length === 0 ? (
+                                    <p className="text-gray-500 dark:text-gray-400">No saved appliances. Use the "Scan Energy Label" button to add one!</p>
+                                ) : (
+                                    appliances.map(app => (
+                                        <div key={app.id} className="flex justify-between items-center p-3 border dark:border-gray-700 rounded-lg bg-gray-50 dark:bg-gray-700">
+                                            <div>
+                                                <p className="font-semibold">{app.name}</p>
+                                                <p className="text-sm text-gray-500 dark:text-gray-400">
+                                                    {formatCurrency(app.price)} | {formatNumber(app.aec)} kWh/yr
+                                                </p>
+                                            </div>
+                                            <button
+                                                onClick={() => onPick(app)}
+                                                className="px-3 py-1 bg-green-500 text-white rounded-full text-sm hover:bg-green-600 transition"
+                                            >
+                                                Select
+                                            </button>
+                                        </div>
+                                    ))
+                                )}
+                            </div>
+                        </div>
+                    </div>
+                );
+
+
+                return (
+                    <div className="p-4 sm:p-8 space-y-8">
+                        <div className="flex justify-between items-center flex-wrap gap-4">
+                            <h2 className="text-3xl font-extrabold text-gray-900 dark:text-white">Appliance Comparison</h2>
+                            <button 
+                                onClick={() => setIsAdding(true)} 
+                                className="px-6 py-3 bg-red-500 text-white font-bold rounded-full shadow-lg hover:bg-red-600 transition-all duration-300 transform hover:scale-105"
+                                // The OCR camera feature is simulated by opening the Add Appliance form.
+                            >
+                                <i className="fas fa-camera mr-2"></i> Scan Energy Label
+                            </button>
+                        </div>
+                        
+                        {isAdding && <ApplianceForm onSubmit={addAppliance} />}
+                        {isSelecting && <ApplianceSelector onPick={handleAppliancePick} onCancel={() => setIsSelecting(false)} />}
+
+                        {/* Comparison Cards */}
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                            <ComparisonCard 
+                                appliance={comparison.A} 
+                                type="A" 
+                                onSelect={handleSelectAppliance} 
+                                onDelete={deleteAppliance} 
+                            />
+                            <ComparisonCard 
+                                appliance={comparison.B} 
+                                type="B" 
+                                onSelect={handleSelectAppliance} 
+                                onDelete={deleteAppliance} 
+                            />
+                        </div>
+
+                        {/* Time-to-Save Result */}
+                        <div className="p-6 bg-white dark:bg-gray-800 rounded-xl shadow-2xl border-t-4 border-indigo-500">
+                            {comparison.A && comparison.B && comparisonResult ? (
+                                <div className="text-center">
+                                    <p className="text-sm font-medium text-gray-500 dark:text-gray-400 mb-2">
+                                        Comparing {comparisonResult.moreEfficient.name} vs {comparisonResult.lessEfficient.name}
+                                    </p>
+                                    
+                                    <h3 className="text-4xl sm:text-5xl font-extrabold text-indigo-600 dark:text-indigo-400">
+                                        <span className="mr-2"><i className="fas fa-stopwatch"></i></span>
+                                        Time-to-Save: {formatNumber(comparisonResult.timeToSaveYears, 2)} Years
+                                    </h3>
+                                    <p className="text-lg text-gray-700 dark:text-gray-300 mt-2">
+                                        The initial price difference of <span className="font-bold text-indigo-700 dark:text-indigo-300">{formatCurrency(comparisonResult.priceDifference)}</span> will be recovered in this time.
+                                    </p>
+                                    <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-4 max-w-md mx-auto">
+                                        <p className="p-3 bg-green-50 text-green-700 dark:bg-green-900 dark:text-green-300 rounded-lg">
+                                            Annual Savings: <span className="font-bold">{formatCurrency(comparisonResult.annualSavings)}</span>
+                                        </p>
+                                        <p className="p-3 bg-red-50 text-red-700 dark:bg-red-900 dark:text-red-300 rounded-lg">
+                                            Rate: <span className="font-bold">{formatCurrency(electricityRate)}/kWh</span>
+                                        </p>
+                                    </div>
+                                </div>
+                            ) : (
+                                <div className="text-center p-8">
+                                    <i className="fas fa-balance-scale text-5xl text-gray-300 dark:text-gray-600 mb-4"></i>
+                                    <p className="text-xl font-semibold text-gray-600 dark:text-gray-300">
+                                        Select two appliances above to calculate the "Time-to-Save" metric.
+                                    </p>
+                                </div>
+                            )}
+                        </div>
+
+                        {/* Saved Appliances List */}
+                        <div className="pt-4">
+                            <h3 className="text-xl font-bold mb-3 dark:text-white">Your Saved Appliances ({appliances.length})</h3>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                                {appliances.map(app => (
+                                    <div key={app.id} className="p-3 bg-white dark:bg-gray-700 rounded-lg shadow flex justify-between items-center">
+                                        <div>
+                                            <p className="font-semibold truncate">{app.name}</p>
+                                            <p className="text-sm text-gray-500 dark:text-gray-400">AEC: {formatNumber(app.aec)} kWh/yr</p>
+                                        </div>
+                                        <button 
+                                            onClick={() => deleteAppliance(app.id)}
+                                            className="text-red-400 hover:text-red-600 p-2 transition"
+                                        >
+                                            <i className="fas fa-trash-alt text-lg"></i>
+                                        </button>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    </div>
+                );
+            };
+
+            const DashboardView = () => {
+                const [isLogging, setIsLogging] = React.useState(false);
+                const [kwhUsed, setKwhUsed] = React.useState('');
+                const [date, setDate] = React.useState(new Date().toISOString().substring(0, 7));
+                const [logError, setLogError] = React.useState('');
+
+                const handleSubmitLog = (e) => {
+                    e.preventDefault();
+                    setLogError('');
+                    if (!kwhUsed || isNaN(kwhUsed) || parseFloat(kwhUsed) < 0) {
+                        setLogError('Please enter a valid amount of kWh used.');
+                        return;
+                    }
+                    if (!date) {
+                        setLogError('Please select a month and year.');
+                        return;
+                    }
+
+                    addMonthlyLog({ kwhUsed, date: new Date(date) });
+                    setKwhUsed('');
+                    setIsLogging(false);
+                };
+
+                const totalKWH = monthlyLogs.reduce((sum, log) => sum + log.kwhUsed, 0);
+                const totalCost = totalKWH * electricityRate;
+                const carbonKg = totalKWH * CARBON_FACTOR_KG_PER_KWH;
+
+                return (
+                    <div className="p-4 sm:p-8 space-y-6">
+                        <h2 className="text-3xl font-extrabold text-gray-900 dark:text-white">Energy Tracking & Audit</h2>
+
+                        {/* Summary Cards */}
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                            <div className="bg-white dark:bg-gray-800 p-5 rounded-xl shadow-md border-b-4 border-indigo-400">
+                                <p className="text-sm text-gray-500 dark:text-gray-400">Total kWh Tracked (Last 12 Mo)</p>
+                                <p className="text-3xl font-bold text-indigo-600 dark:text-indigo-400">{formatNumber(totalKWH)} kWh</p>
+                            </div>
+                            <div className="bg-white dark:bg-gray-800 p-5 rounded-xl shadow-md border-b-4 border-green-400">
+                                <p className="text-sm text-gray-500 dark:text-gray-400">Total Estimated Cost (Last 12 Mo)</p>
+                                <p className="text-3xl font-bold text-green-600 dark:text-green-400">{formatCurrency(totalCost)}</p>
+                            </div>
+                            <div className="bg-white dark:bg-gray-800 p-5 rounded-xl shadow-md border-b-4 border-red-400">
+                                <p className="text-sm text-gray-500 dark:text-gray-400">Carbon Footprint (Last 12 Mo)</p>
+                                <p className="text-3xl font-bold text-red-600 dark:text-red-400">{formatNumber(carbonKg)} kg CO₂</p>
+                            </div>
+                        </div>
+
+                        {/* Monthly Tracking Section */}
+                        <div className="bg-white dark:bg-gray-800 p-6 rounded-xl shadow-lg">
+                            <div className="flex justify-between items-center mb-4">
+                                <h3 className="text-xl font-bold dark:text-white">Monthly Energy Log</h3>
+                                <button 
+                                    onClick={() => setIsLogging(true)} 
+                                    className="px-4 py-2 bg-indigo-500 text-white rounded-full text-sm hover:bg-indigo-600 transition"
+                                >
+                                    <i className="fas fa-plus mr-1"></i> Add Log
+                                </button>
+                            </div>
+
+                            {/* Log Form Modal */}
+                            {isLogging && (
+                                <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center p-4 z-50">
+                                    <form onSubmit={handleSubmitLog} className="bg-white dark:bg-gray-800 rounded-xl shadow-2xl w-full max-w-md p-6 space-y-4">
+                                        <h3 className="text-xl font-bold mb-4">Log Monthly Usage</h3>
+                                        <input
+                                            type="month"
+                                            value={date}
+                                            onChange={(e) => setDate(e.target.value)}
+                                            className="w-full p-3 border border-gray-300 dark:border-gray-600 rounded-lg dark:bg-gray-700"
+                                        />
+                                        <input
+                                            type="number"
+                                            placeholder="Total kWh Used for the Month"
+                                            value={kwhUsed}
+                                            onChange={(e) => setKwhUsed(e.target.value)}
+                                            className="w-full p-3 border border-gray-300 dark:border-gray-600 rounded-lg dark:bg-gray-700"
+                                            min="0"
+                                        />
+                                        {logError && <p className="text-red-500 text-sm">{logError}</p>}
+                                        <div className="flex justify-end space-x-3">
+                                            <button
+                                                type="button"
+                                                onClick={() => setIsLogging(false)}
+                                                className="px-4 py-2 border rounded-full text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700"
+                                            >
+                                                Cancel
+                                            </button>
+                                            <button
+                                                type="submit"
+                                                className="px-4 py-2 bg-indigo-600 text-white rounded-full hover:bg-indigo-700"
+                                            >
+                                                Save Log
+                                            </button>
+                                        </div>
+                                    </form>
+                                </div>
+                            )}
+                            
+                            {/* Log List */}
+                            <div className="overflow-x-auto">
+                                <table className="min-w-full divide-y divide-gray-200 dark:divide-gray-700">
+                                    <thead className="bg-gray-50 dark:bg-gray-700">
+                                        <tr>
+                                            <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Month</th>
+                                            <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">kWh Used</th>
+                                            <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 dark:text-gray-300 uppercase tracking-wider">Cost</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="bg-white dark:bg-gray-800 divide-y divide-gray-200 dark:divide-gray-700">
+                                        {monthlyLogs.length > 0 ? (
+                                            monthlyLogs.map(log => (
+                                                <tr key={log.id}>
+                                                    <td className="px-4 py-3 whitespace-nowrap text-sm font-medium text-gray-900 dark:text-white">
+                                                        {new Date(log.date).toLocaleDateString('en-US', { month: 'short', year: 'numeric' })}
+                                                    </td>
+                                                    <td className="px-4 py-3 whitespace-nowrap text-sm text-right text-gray-500 dark:text-gray-300">
+                                                        {formatNumber(log.kwhUsed)} kWh
+                                                    </td>
+                                                    <td className="px-4 py-3 whitespace-nowrap text-sm text-right text-green-600 dark:text-green-400 font-semibold">
+                                                        {formatCurrency(log.kwhUsed * electricityRate)}
+                                                    </td>
+                                                </tr>
+                                            ))
+                                        ) : (
+                                            <tr>
+                                                <td colSpan="3" className="px-4 py-4 text-center text-sm text-gray-500 dark:text-gray-400">
+                                                    No logs yet. Add your monthly meter readings to start tracking!
+                                                </td>
+                                            </tr>
+                                        )}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                );
+            };
+
+            const SettingsView = () => {
+                const [rateInput, setRateInput] = React.useState(electricityRate.toString());
+                const [isSaved, setIsSaved] = React.useState(false);
+                const [settingError, setSettingError] = React.useState('');
+
+                React.useEffect(() => {
+                    setRateInput(electricityRate.toString());
+                }, [electricityRate]);
+
+                const handleSave = () => {
+                    setSettingError('');
+                    const newRate = parseFloat(rateInput);
+                    if (isNaN(newRate) || newRate < 0) {
+                        setSettingError("Please enter a valid, positive electricity rate.");
+                        return;
+                    }
+                    saveRate(newRate);
+                    setIsSaved(true);
+                    setTimeout(() => setIsSaved(false), 2000);
+                };
+
+                return (
+                    <div className="p-4 sm:p-8 space-y-6">
+                        <h2 className="text-3xl font-extrabold text-gray-900 dark:text-white">User Settings</h2>
+
+                        <div className="bg-white dark:bg-gray-800 p-6 rounded-xl shadow-lg space-y-6">
+                            <h3 className="text-xl font-bold dark:text-white border-b pb-3 dark:border-gray-700">
+                                Personalized Utility Rate
+                            </h3>
+                            <p className="text-gray-600 dark:text-gray-300">
+                                Enter your exact local electricity cost per kilowatt-hour (kWh). Current rate is: <span className="font-semibold">{formatCurrency(electricityRate)}/kWh</span>.
+                            </p>
+                            <div>
+                                <label className="block text-sm font-medium text-gray-700 dark:text-gray-400 mb-1">
+                                    Electricity Cost per kWh
+                                </label>
+                                <div className="mt-1 flex rounded-md shadow-sm">
+                                    <span className="inline-flex items-center px-3 rounded-l-md border border-r-0 border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-700 text-gray-500 text-sm">
+                                        $ / kWh
+                                    </span>
+                                    <input
+                                        type="number"
+                                        step="0.001"
+                                        min="0"
+                                        value={rateInput}
+                                        onChange={(e) => { setRateInput(e.target.value); setIsSaved(false); }}
+                                        className="flex-1 block w-full rounded-none rounded-r-md p-3 border-gray-300 dark:border-gray-600 dark:bg-gray-700"
+                                        placeholder="0.15"
+                                    />
+                                </div>
+                                {settingError && <p className="mt-2 text-red-500 text-sm">{settingError}</p>}
+                            </div>
+
+                            <div className="flex justify-end items-center">
+                                {isSaved && (
+                                    <p className="text-green-600 dark:text-green-400 mr-4 font-semibold transition-opacity duration-300">
+                                        <i className="fas fa-check-circle mr-1"></i> Rate Saved!
+                                    </p>
+                                )}
+                                <button
+                                    onClick={handleSave}
+                                    className="px-6 py-2 bg-indigo-600 text-white font-semibold rounded-full shadow-md hover:bg-indigo-700 transition"
+                                >
+                                    Save Rate
+                                </button>
+                            </div>
+                        </div>
+
+                        <div className="bg-white dark:bg-gray-800 p-6 rounded-xl shadow-lg">
+                            <h3 className="text-xl font-bold dark:text-white border-b pb-3 dark:border-gray-700">
+                                User Account
+                            </h3>
+                            {user ? (
+                                <div className="mt-4 space-y-3">
+                                    <p className="text-gray-600 dark:text-gray-300">
+                                        Signed in as: <span className="font-semibold">{user.email || 'Anonymous User'}</span>
+                                    </p>
+                                    <p className="text-xs text-gray-500 dark:text-gray-400 break-words">
+                                        User ID: {userId}
+                                    </p>
+                                    {user.isAnonymous ? (
+                                        <button
+                                            onClick={handleGoogleSignIn}
+                                            className="px-4 py-2 bg-blue-600 text-white font-semibold rounded-full shadow-md hover:bg-blue-700 transition"
+                                        >
+                                            <i className="fab fa-google mr-2"></i> Connect Google Account
+                                        </button>
+                                    ) : (
+                                        <button
+                                            onClick={handleSignOut}
+                                            className="px-4 py-2 border border-red-500 text-red-500 font-semibold rounded-full hover:bg-red-50 hover:text-white hover:bg-red-600 transition"
+                                        >
+                                            Sign Out
+                                        </button>
+                                    )}
+                                </div>
+                            ) : (
+                                <div className="mt-4">
+                                    <p className="text-gray-600 dark:text-gray-300 mb-4">
+                                        Sign in with Google to secure your appliance data and logs.
+                                    </p>
+                                    <button
+                                        onClick={handleGoogleSignIn}
+                                        className="px-4 py-2 bg-blue-600 text-white font-semibold rounded-full shadow-md hover:bg-blue-700 transition"
+                                    >
+                                        <i className="fab fa-google mr-2"></i> Sign In with Google
+                                    </button>
+                                </div>
+                            )}
+                            {error && (
+                                <div className="p-3 mt-4 bg-red-100 border-l-4 border-red-500 text-red-700 rounded-lg" role="alert">
+                                    <p className="font-bold">Error</p>
+                                    <p className="text-sm">{error}</p>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                );
+            };
+
+
+            // --- Main App Renderer ---
+            if (isLoading || !isAuthReady) {
+                return (
+                    <div className="min-h-screen flex items-center justify-center bg-gray-100 dark:bg-gray-900">
+                        <div className="flex items-center space-x-2 text-indigo-600 dark:text-indigo-400">
+                            <i className="fas fa-spinner fa-spin text-3xl"></i>
+                            <span className="text-xl font-semibold">Loading WattCompare...</span>
+                        </div>
+                    </div>
+                );
+            }
+            
+            // Choose which view to render
+            const renderView = () => {
+                switch (view) {
+                    case 'compare':
+                        return <ComparisonView />;
+                    case 'dashboard':
+                        return <DashboardView />;
+                    case 'settings':
+                        return <SettingsView />;
+                    default:
+                        return <ComparisonView />;
+                }
+            };
+
+            return (
+                <div className="min-h-screen bg-gray-100 dark:bg-gray-900 text-gray-900 dark:text-white font-sans flex flex-col">
+                    <header className="sticky top-0 z-10 bg-white dark:bg-gray-800 shadow-md">
+                        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+                            <div className="flex justify-between items-center h-16">
+                                <div className="flex-shrink-0 flex items-center">
+                                    <i className="fas fa-bolt text-2xl text-indigo-600 dark:text-indigo-400 mr-2"></i>
+                                    <span className="text-xl font-extrabold tracking-tight">WattCompare</span>
+                                </div>
+                                <div className="hidden sm:flex space-x-4">
+                                    <NavButton target="compare" label="Compare" icon="fas fa-balance-scale" />
+                                    <NavButton target="dashboard" label="Tracking & Audit" icon="fas fa-chart-line" />
+                                    <NavButton target="settings" label="Settings" icon="fas fa-cog" />
+                                </div>
+                                <div className="flex items-center space-x-3">
+                                     {user && !user.isAnonymous && user.email && (
+                                        <span className="hidden lg:inline text-sm text-gray-600 dark:text-gray-400 truncate max-w-xs">
+                                            {user.email}
+                                        </span>
+                                    )}
+                                    <button 
+                                        onClick={() => setView('settings')}
+                                        className="p-2 rounded-full text-gray-500 hover:text-indigo-600 hover:bg-gray-100 dark:hover:bg-gray-700 transition"
+                                    >
+                                        <i className="fas fa-user-circle text-2xl"></i>
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </header>
+
+                    <main className="max-w-7xl mx-auto pb-12 w-full flex-grow">
+                        {renderView()}
+                    </main>
+
+                    {/* Mobile Nav Bar */}
+                    <div className="fixed bottom-0 left-0 right-0 bg-white dark:bg-gray-800 shadow-xl border-t border-gray-200 dark:border-gray-700 sm:hidden z-20">
+                        <div className="flex justify-around h-16">
+                            <NavButton target="compare" label="Compare" icon="fas fa-balance-scale" />
+                            <NavButton target="dashboard" label="Tracking" icon="fas fa-chart-line" />
+                            <NavButton target="settings" label="Settings" icon="fas fa-cog" />
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+        
+        // Render the main App component
+        ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+
+    </script>
+</body>
+</html>
